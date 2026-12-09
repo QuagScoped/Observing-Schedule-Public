@@ -146,10 +146,10 @@ class SkyPlot:
     # Scheduling
 
     def make_schedule(self, cooldown=1, strategy="alternating", mode="equal_visits",
-                      visits_per_star=None):
+                      visits_per_star=None, group_size=1):
         """
         strategy : "alternating" (alias "alternate")
-                   Switches between stars over the night, using cooldown.
+                   Switches between stars over the night, using cooldown and group_size.
                    "consecutive"
                    Observes each star in one block, in the order the stars were added.
         mode     : "equal_visits" (default)
@@ -157,8 +157,10 @@ class SkyPlot:
                    "equal_time"
                    Every star gets the same total observing time
                    (10 visits of 1 s equals 1 visit of 10 s).
-        cooldown : only used by "alternating". Number of visits that must happen
-                   between two visits of the same star (relaxed if nothing else is visible).
+        cooldown : only used by "alternating". Number of turns (groups) that must happen
+                   between two turns of the same star (relaxed if nothing else is visible).
+        group_size : only used by "alternating". Number of exposures taken back-to-back
+                   each time a star is picked. 1 = plain alternating.
         visits_per_star : only used by "consecutive". Optional int or {star: int} that
                    overrides the number of visits computed from `mode`.
         """
@@ -170,6 +172,10 @@ class SkyPlot:
         mode = mode.lower()
         if mode not in ("equal_visits", "equal_time"):
             raise ValueError(f"Unknown mode '{mode}'. Use 'equal_visits' or 'equal_time'.")
+
+        if int(group_size) != group_size or group_size < 1:
+            raise ValueError("group_size must be a whole number >= 1")
+        group_size = int(group_size)
 
         # length of a visit in windows:
         #   first visit (slewing + observing), repeat visit (readout + observing)
@@ -184,7 +190,7 @@ class SkyPlot:
         }
 
         if strategy in ("alternating", "alternate"):
-            visits = self._schedule_alternating(cooldown, mode)
+            visits = self._schedule_alternating(cooldown, mode, group_size)
         elif strategy == "consecutive":
             visits = self._schedule_consecutive(mode, visits_per_star)
         else:
@@ -205,19 +211,19 @@ class SkyPlot:
         bc = self._bad_cum[star]
         return bc[i + L] - bc[i] == 0
 
-    def _schedule_alternating(self, cooldown, mode):
+    def _schedule_alternating(self, cooldown, mode, group_size):
         visits = []
         n_visits = {s: 0 for s in self.star_names}
         exp_time = {s: 0 for s in self.star_names}
 
-        # cooldown mechanic (counted in visits), start at large negative
+        # cooldown mechanic (counted in turns, one turn = one group), start at large negative
         last_used = {s: -999 for s in self.star_names}
 
         # what to balance
         key = (lambda s: n_visits[s]) if mode == "equal_visits" else (lambda s: exp_time[s])
 
         i = 0 # current window
-        visit_no = 0
+        turn_no = 0
         last_star = None # star of the previous visit
         last_end = -1    # window at which the previous visit ended
         while i < self.N_slots:
@@ -233,18 +239,30 @@ class SkyPlot:
                 continue
 
             # filter out recently used stars
-            eligible = [s for s in visible if visit_no - last_used[s] > cooldown]
+            eligible = [s for s in visible if turn_no - last_used[s] > cooldown]
             if not eligible:
                 eligible = visible # if all in cooldown, relax the rule
 
             # pick star with least visits / least observing time (ties: order of adding)
             chosen = min(eligible, key=key)
-            visits.append((i, chosen, lead[chosen]))
-            n_visits[chosen] += 1
-            exp_time[chosen] += self.star_texp[chosen]
-            last_used[chosen] = visit_no
-            visit_no += 1
-            i += lead[chosen] + self.star_texp[chosen]
+
+            # take up to group_size exposures of the chosen star back-to-back
+            for k in range(group_size):
+                ld = lead[chosen] if k == 0 else self.t_readout
+                L = ld + self.star_texp[chosen]
+
+                # the first exposure is guaranteed to fit, later ones need a check
+                # (star may set, or the night may end, before the group is complete)
+                if k > 0 and not self._fits(chosen, i, L):
+                    break
+
+                visits.append((i, chosen, ld))
+                n_visits[chosen] += 1
+                exp_time[chosen] += self.star_texp[chosen]
+                i += L
+
+            last_used[chosen] = turn_no
+            turn_no += 1
             last_star, last_end = chosen, i
 
         return visits
@@ -603,7 +621,8 @@ for star, t_exp in stars.items():
     schedule1.add_star_name(star, t_exp=t_exp)
 
 # strategy: "alternating" / "consecutive"   mode: "equal_visits" / "equal_time"
-schedule1.make_schedule(cooldown=2, strategy="consecutive", mode="equal_time")
+schedule1.make_schedule(cooldown=2, strategy="alternate", mode="equal_time",
+                        group_size=3)
 schedule1.polar_plot(big_labels=False)
 schedule1.elevation_plot(big_labels=False)
 
