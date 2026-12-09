@@ -7,11 +7,14 @@ The (hopefully) final version of skyplot, for all your skyplotting needs.
 CHANGES in this version:
 - The night is divided into windows of 1 second.
 - Every target gets its own observing time (t_exp, in whole seconds) when it is added.
-- A visit to a target with t_exp = 10 s occupies 10 windows (+ t_slew windows if t_slew > 0).
+- A first visit to a target occupies t_slew + t_exp windows.
+- A visit directly after a visit to the same target (repeat) skips the slew and only
+  reserves t_readout + t_exp windows.
 - make_schedule has two ways of ordering (strategy) and two ways of balancing (mode):
     strategy: "alternating" (alias "alternate") or "consecutive"   (as before)
     mode:     "equal_visits" -> every target gets the same number of visits
               "equal_time"   -> every target gets the same total observing time
+- create_script merges back-to-back visits of the same target under one header.
 
 IMPORTANT: UTC is used everywhere, but the mount might be set to CET (UTC+1)!
 
@@ -38,12 +41,13 @@ def mins_to_h(h, m, s):
 #%% Class definition
 
 class SkyPlot:
-    def __init__(self, date, lon=None, lat=None, h=None, t_slew=10):
+    def __init__(self, date, lon=None, lat=None, h=None, t_slew=10, t_readout=1):
         """
-        date   : "YYYY-MM-DD"
-        t_slew : slewing time in s that is added in front of every visit.
-                 With t_slew=0 a target with t_exp=10 takes exactly 10 windows of 1 s.
-                 With t_slew=60 a visit takes 60 + t_exp windows (like the old 60 s reserve).
+        date      : "YYYY-MM-DD"
+        t_slew    : time in s reserved in front of the first visit to a target (slewing).
+        t_readout : time in s reserved in front of every repeat visit to the same target
+                    (readout between exposures, no slewing needed).
+        A first visit takes t_slew + t_exp windows of 1 s, a repeat visit t_readout + t_exp.
         """
 
         # variable definitions
@@ -53,12 +57,15 @@ class SkyPlot:
         self.star_ra = {}
         self.star_dec = {}
         self.star_texp = {}  # observing time per visit (s), set when adding the star
-        self.schedule = []   # list of (start_slot, star), filled by make_schedule
+        self.schedule = []   # list of (start_slot, star, lead), filled by make_schedule
+                             # lead = slew/readout time reserved before the exposure
 
-        # slewing time
-        if t_slew < 0 or int(t_slew) != t_slew:
-            raise ValueError("t_slew must be a non-negative whole number of seconds")
+        # slewing and readout time
+        for label, val in (("t_slew", t_slew), ("t_readout", t_readout)):
+            if val < 0 or int(val) != val:
+                raise ValueError(f"{label} must be a non-negative whole number of seconds")
         self.t_slew = int(t_slew)
+        self.t_readout = int(t_readout)
 
         # empty save locations
         self.save_path = None
@@ -164,8 +171,10 @@ class SkyPlot:
         if mode not in ("equal_visits", "equal_time"):
             raise ValueError(f"Unknown mode '{mode}'. Use 'equal_visits' or 'equal_time'.")
 
-        # length of one visit in windows (slewing + observing)
-        self.block_len = {s: self.t_slew + self.star_texp[s] for s in self.star_names}
+        # length of a visit in windows:
+        #   first visit (slewing + observing), repeat visit (readout + observing)
+        self.first_len = {s: self.t_slew + self.star_texp[s] for s in self.star_names}
+        self.repeat_len = {s: self.t_readout + self.star_texp[s] for s in self.star_names}
 
         # cumulative count of "below altitude limit" windows, used to check
         # in O(1) if a star is above the limit during a whole visit
@@ -188,10 +197,9 @@ class SkyPlot:
         self._print_summary()
         self._warn_unscheduled()
 
-    def _fits(self, star, i):
-        """True if a visit to `star` starting at window i fits in the night
+    def _fits(self, star, i, L):
+        """True if a visit of L windows to `star` starting at window i fits in the night
         and the star is above the altitude limit during the whole visit."""
-        L = self.block_len[star]
         if i + L > self.N_slots:
             return False
         bc = self._bad_cum[star]
@@ -210,8 +218,14 @@ class SkyPlot:
 
         i = 0 # current window
         visit_no = 0
+        last_star = None # star of the previous visit
+        last_end = -1    # window at which the previous visit ended
         while i < self.N_slots:
-            visible = [s for s in self.star_names if self._fits(s, i)]
+            # lead time per star: readout if it directly continues the previous visit, else slew
+            lead = {s: (self.t_readout if (s == last_star and i == last_end) else self.t_slew)
+                    for s in self.star_names}
+            visible = [s for s in self.star_names
+                       if self._fits(s, i, lead[s] + self.star_texp[s])]
 
             # nothing can be observed starting from this window, try the next second
             if not visible:
@@ -225,39 +239,51 @@ class SkyPlot:
 
             # pick star with least visits / least observing time (ties: order of adding)
             chosen = min(eligible, key=key)
-            visits.append((i, chosen))
+            visits.append((i, chosen, lead[chosen]))
             n_visits[chosen] += 1
             exp_time[chosen] += self.star_texp[chosen]
             last_used[chosen] = visit_no
             visit_no += 1
-            i += self.block_len[chosen]
+            i += lead[chosen] + self.star_texp[chosen]
+            last_star, last_end = chosen, i
 
         return visits
 
+    def _run_len(self, star, n):
+        """Windows needed for n back-to-back visits to a star (1 slew + n-1 readouts)."""
+        if n <= 0:
+            return 0
+        return self.first_len[star] + (n - 1) * self.repeat_len[star]
+
     def _consecutive_visit_counts(self, mode, visits_per_star):
         names = self.star_names
-        L = self.block_len
         t = self.star_texp
         N = self.N_slots
 
         if mode == "equal_visits":
-            counts = {s: N // sum(L.values()) for s in names}
+            # largest n such that n visits of every star fit in the night
+            n = 0
+            while sum(self._run_len(s, n + 1) for s in names) <= N:
+                n += 1
+            counts = {s: n for s in names}
             key = lambda s: counts[s]
         else:
-            # common observing time T per star, such that the visits together fill the night
-            T = N / sum(L[s] / t[s] for s in names)
+            # common observing time T per star, such that the runs together fill the night
+            spare = N - sum(self.first_len[s] - self.repeat_len[s] for s in names)
+            T = max(spare / sum(self.repeat_len[s] / t[s] for s in names), 0)
             counts = {s: int(T // t[s]) for s in names}
             key = lambda s: counts[s] * t[s]
 
         # hand out leftover time as extra visits to the star that is furthest behind
-        left = N - sum(counts[s] * L[s] for s in names)
+        extra_cost = lambda s: self.first_len[s] if counts[s] == 0 else self.repeat_len[s]
+        left = N - sum(self._run_len(s, counts[s]) for s in names)
         while True:
-            candidates = [s for s in names if L[s] <= left]
+            candidates = [s for s in names if extra_cost(s) <= left]
             if not candidates:
                 break
             s = min(candidates, key=key)
+            left -= extra_cost(s)
             counts[s] += 1
-            left -= L[s]
 
         # manual override
         if visits_per_star is not None:
@@ -279,17 +305,26 @@ class SkyPlot:
         visits = []
         blanked = 0
         i = 0
+        last_star = None
+        last_end = -1
         for star in self.star_names:
-            for _ in range(counts[star]):
-                if i + self.block_len[star] > self.N_slots:
+            for k in range(counts[star]):
+                # repeat visit if it directly continues a scheduled visit to the same star
+                is_repeat = (star == last_star and i == last_end)
+                lead = self.t_readout if is_repeat else self.t_slew
+                L = lead + self.star_texp[star]
+
+                if i + L > self.N_slots:
                     break # night is over
 
                 # blank out visits where the star is below the altitude limit
-                if self._fits(star, i):
-                    visits.append((i, star))
+                if self._fits(star, i, L):
+                    visits.append((i, star, lead))
+                    i += L
+                    last_star, last_end = star, i
                 else:
                     blanked += 1
-                i += self.block_len[star]
+                    i += self.first_len[star] if k == 0 else self.repeat_len[star]
 
         if blanked:
             print(f"NOTE: {blanked} planned visit(s) were dropped because the star was "
@@ -301,32 +336,33 @@ class SkyPlot:
         self.obs_alt = {}    # altitude per visit
         self.obs_azi = {}    # azimuth per visit
         self.obs_times = {}  # time per visit
-        self.obs_starts = {} # window index at which each visit starts (incl. slewing)
+        self.obs_starts = {} # window index at which each visit starts (incl. slew/readout)
         for star in self.star_names:
-            starts = np.array([st for st, s in visits if s == star], dtype=int)
-            idx = starts + self.t_slew
+            sel = [(st, ld) for st, s, ld in visits if s == star]
+            starts = np.array([st for st, _ in sel], dtype=int)
+            leads = np.array([ld for _, ld in sel], dtype=int)
+            idx = starts + leads # start of the actual exposure
             self.obs_starts[star] = starts
             self.obs_alt[star] = self.star_lib[star][idx]
             self.obs_azi[star] = self.star_azi[star][idx]
             self.obs_times[star] = self.observation_time[idx]
 
     def _print_summary(self):
-        busy = 0
+        busy = sum(ld + self.star_texp[s] for _, s, ld in self.schedule)
         print("Schedule summary:")
         for star in self.star_names:
             n = len(self.obs_starts[star])
             t = self.star_texp[star]
-            busy += n * self.block_len[star]
             print(f"  {star}: {n} visits x {t} s = {n * t} s observing time")
-        print(f"  Night: {self.N_slots} s, used (incl. slewing): {busy} s, idle: {self.N_slots - busy} s")
+        print(f"  Night: {self.N_slots} s, used (incl. slewing/readout): {busy} s, idle: {self.N_slots - busy} s")
 
     def _warn_unscheduled(self):
-        scheduled = {s for _, s in self.schedule}
+        scheduled = {s for _, s, _ in self.schedule}
         for star in self.star_names:
             if star in scheduled:
                 continue
 
-            L = self.block_len[star]
+            L = self.first_len[star]
             if L <= self.N_slots:
                 bc = self._bad_cum[star]
                 ok = np.where((bc[L:] - bc[:-L]) == 0)[0] # start windows where a full visit fits
@@ -458,8 +494,20 @@ class SkyPlot:
 
     def create_script(self, name, start_time=None, end_time=None):
         """
-        Writes one OBJ/DT/RA/DEC/EXP block per scheduled visit. The exposure time
-        is the t_exp that was given when the star was added.
+        Writes the schedule to a text file. Back-to-back visits to the same target
+        share one OBJ/DT/RA/DEC header, followed by one EXP line per visit:
+
+            OBJ Caph
+            DT 2026:03:05:19:30:00
+            RA ...
+            DEC ...
+            EXP 150
+            EXP 150
+            EXP 150
+
+        Visits are only merged if they directly follow each other in time (the next
+        visit starts exactly when the previous one ends). Any gap or other target
+        in between starts a new block with its own header and DT.
 
         Parameters
         ----------
@@ -470,7 +518,7 @@ class SkyPlot:
         end_time : Time object, optional
             Skip visits starting after this time.
 
-        DT is the start of the visit. If t_slew > 0, the exposure starts t_slew seconds later.
+        DT is the start of the first visit in a block (the slew starts here).
         """
 
         # check if path is set
@@ -486,37 +534,55 @@ class SkyPlot:
 
         savename = self.save_path / f"{name}_{date_str}_{seconds_since_midnight}.txt"
 
-        # track written and skipped visits
-        visits = {s: 0 for s in self.star_names}
+        # 1) apply start/end time filter
+        kept = []
         skip = 0 # outside start/end time
+        for start, target, lead in self.schedule:
+            t_visit = self.observation_time[start]
 
+            # skip until start time:
+            if start_time is not None and start_time > t_visit:
+                skip += 1
+                continue
+
+            # skip after end time:
+            if end_time is not None and end_time < t_visit:
+                skip += 1
+                continue
+
+            kept.append((start, target, lead))
+
+        # 2) group back-to-back visits of the same target into one block
+        blocks = []
+        for start, target, lead in kept:
+            if (blocks and blocks[-1]["target"] == target
+                    and blocks[-1]["end"] == start): # directly follows previous visit
+                blocks[-1]["n"] += 1
+            else:
+                blocks.append({"target": target, "start": start, "n": 1})
+            blocks[-1]["end"] = start + lead + self.star_texp[target]
+
+        # 3) write file
+        visits = {s: 0 for s in self.star_names}
         with open(savename, "w") as text_file:
-            for start, target in self.schedule:
-                t_visit = self.observation_time[start]
+            for b in blocks:
+                target = b["target"]
+                t_block = self.observation_time[b["start"]]
 
-                # skip until start time:
-                if start_time is not None and start_time > t_visit:
-                    skip += 1
-                    continue
-
-                # skip after end time:
-                if end_time is not None and end_time < t_visit:
-                    skip += 1
-                    continue
-
-                # write file
                 text_file.write(f"OBJ {target}\n")
-                text_file.write("DT " + t_visit.strftime("%Y:%m:%d:%H:%M:%S") + "\n")
+                text_file.write("DT " + t_block.strftime("%Y:%m:%d:%H:%M:%S") + "\n")
                 text_file.write("RA " + self.star_ra[target].to_string(unit=u.hour, sep=':', precision=2, pad=True) + "\n")
                 text_file.write("DEC " + self.star_dec[target].to_string(unit=u.deg, sep=':', precision=2, pad=True) + "\n")
-                text_file.write(f"EXP {self.star_texp[target]}\n")
+                for _ in range(b["n"]):
+                    text_file.write(f"EXP {self.star_texp[target]}\n")
                 text_file.write("\n")
-                visits[target] += 1
+                visits[target] += b["n"]
 
         # print some results
-        print(f"Saved {sum(visits.values())} targets to {savename} ({skip} outside start/end time).")
+        print(f"Saved {len(blocks)} target blocks ({sum(visits.values())} exposures) to {savename} "
+              f"({skip} visits outside start/end time).")
         for s in self.star_names:
-            print(f"  {s}: {visits[s]} visits x {self.star_texp[s]} s")
+            print(f"  {s}: {visits[s]} exposures x {self.star_texp[s]} s")
 
     # FUNCTION BELOW DOES NOT WORK YET!
     def create_script_COX(self, name, filter_exp, start_time=None, end_time=None):
@@ -527,7 +593,7 @@ class SkyPlot:
 
 #%% Running the class
 
-schedule1 = SkyPlot(date="2026-03-05", t_slew=10)
+schedule1 = SkyPlot(date="2026-03-05", t_slew=10, t_readout=1)
 schedule1.min_airmass(max_airmass=3)
 
 # observing time per visit (s), given per target
@@ -537,9 +603,9 @@ for star, t_exp in stars.items():
     schedule1.add_star_name(star, t_exp=t_exp)
 
 # strategy: "alternating" / "consecutive"   mode: "equal_visits" / "equal_time"
-schedule1.make_schedule(cooldown=2, strategy="alternate", mode="equal_time")
-schedule1.polar_plot(big_labels=True)
-schedule1.elevation_plot(big_labels=True)
+schedule1.make_schedule(cooldown=2, strategy="consecutive", mode="equal_time")
+schedule1.polar_plot(big_labels=False)
+schedule1.elevation_plot(big_labels=False)
 
 #%% Testing script generator NUX
 
@@ -550,4 +616,16 @@ schedule1.create_script(name="run1")
 # schedule1.make_schedule(strategy="alternating", mode="equal_visits", cooldown=2)
 # schedule1.make_schedule(strategy="consecutive", mode="equal_time")
 # schedule1.make_schedule(strategy="consecutive", mode="equal_visits", visits_per_star={"Caph": 10})
+
+
+
+
+
+
+
+
+
+
+
+
 
