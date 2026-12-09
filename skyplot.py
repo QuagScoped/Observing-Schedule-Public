@@ -622,7 +622,7 @@ for star, t_exp in stars.items():
 
 # strategy: "alternating" / "consecutive"   mode: "equal_visits" / "equal_time"
 schedule1.make_schedule(cooldown=2, strategy="alternate", mode="equal_time",
-                        group_size=3)
+                        group_size=2)
 schedule1.polar_plot(big_labels=False)
 schedule1.elevation_plot(big_labels=False)
 
